@@ -69,7 +69,6 @@ Comparação numérica da cinemática direta entre o modelo de referência em so
 | | Desvio Padrão do Erro ($\sigma$) | `0,3267 mm` |
 | **Erro Relativo** | Erro Relativo Médio | `0,1435 %` |
 | | Erro Relativo Máximo | `0,3307 %` |
-| **Taxa de Precisão** | **Poses com Erro < 1,0 mm** | **`351 de 550 (63,82 %)`** |
 
 #### Análise Gráfica do Erro e Espaço de Trabalho 3D
 ![Gráficos de Validação Hardware vs Software](Resultados/grafico_validacao_vivado.png)
