@@ -49,11 +49,41 @@ Para atingir alto desempenho e execução embarcada, o processamento foi partici
 
 ## 📊 Resultados e Arquitetura
 
+
+### 🧪 Validação do Hardware via Testbench (Octave vs. Vivado — 550 Poses)
+
+A validação numérica da cinemática direta implementada em ponto flutuante (32 bits) foi realizada comparando a saída do testbench VHDL (`tb_Cinematica_550.vhd`) com a referência analítica no GNU Octave para **550 poses**, atingindo **RMSE Euclidiano de 0,9106 mm** e **zero ocorrências de Overflow/NaN/Inf**.
+
+#### Métricas de Erro e Resumo da Simulação
+![Métricas de Erro Testbench](Resultados/26iter2.png)
+
+#### Análise Gráfica do Erro e Espaço de Trabalho 3D
+![Gráficos de Validação Hardware vs Software](Resultados/grafico_validacao_vivado.png)
+
+#### Validação de Iterações / Simulação
+![Validação de Iterações](Resultados/26iterr.png)
+
+
 ### Arquitetura do Sistema (PS + PL)
 ![Arquitetura SoC FPGA](Resultados/Bloc_Desing.png)
 
 ### Convergência do Erro de Posicionamento (Levenberg-Marquardt e PSO)
 ![Gráfico de Erro de Calibração](Resultados/Comparacao.png)
+
+
+### 📊 Consumo de Recursos do Hardware (Utilization)
+![Consumo de Recursos FPGA](Resultados/Pasted%20image%20(11).png)
+![Consumo de Recursos SoC-FPGA](Resultados/Pasted%20image%20(16).png)
+
+---
+
+### ⏱️ Análise Temporal (Setup e Hold Timing)
+![Análise de Timing](Resultados/Pasted%20image%20(13).png)
+
+---
+
+### ⚡ Consumo de Potência (SW, HW e Total no Dispositivo)
+![Análise de Potência](Resultados/Pasted%20image%20(14).png
 
 ---
 
