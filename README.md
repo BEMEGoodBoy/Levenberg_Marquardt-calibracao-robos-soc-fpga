@@ -12,6 +12,7 @@ IP em **VHDL puro** que calcula a posição do TCP (X, Y, Z) do robô Fanuc 200i
 | **Latência** | 2418 ciclos por pose = **13,4 µs** a 180 MHz |
 | **Interfaces** | 1× AXI4-Lite slave, 2× AXI4 master (entrada e saída) |
 | **Calibração** | Levenberg-Marquardt e PSO sobre 28 parâmetros |
+| **Dados oficiais** | `Robot Commands and Measurements.mat` (comandos de junta e medidas do laser tracker) |
 
 ## Sumário
 
@@ -49,7 +50,7 @@ Cada START processa **uma pose**. Para várias poses, o software repete o ciclo 
 1. **Core de cálculo em VHDL** (matrizes, CORDIC, FPU, multiplicação de matrizes).
 2. **Validação numérica no Octave/MATLAB:** a saída do testbench do core foi comparada com o modelo de software, **antes de criar a interface AXI**.
 3. **Interface AXI PS-PL:** slave AXI4-Lite de controle e dois masters AXI4 para leitura e escrita na DDR.
-4. **Software em Python no JupyterLab** (PYNQ) e calibração com LM e PSO.
+4. **Software em Python no JupyterLab** (PYNQ): o script `Calculo_erros` roda a calibração com LM e PSO sobre os dados oficiais e compara o erro antes e depois.
 
 ---
 
@@ -133,7 +134,7 @@ Os parâmetros são somados às constantes nominais dentro do IP (por exemplo, `
 
 ### Modelo em software
 
-[`cinematica_sw_ref.py`](cinematica_sw_ref.py) reproduz essa mesma conta em NumPy (float64 ou float32). Ele serve como referência independente em Python, além do modelo em Octave/MATLAB usado na validação do core:
+[`Software32/cinematica_sw_ref.py`](Software32/cinematica_sw_ref.py) reproduz essa mesma conta em NumPy (float64 ou float32). Ele serve como referência independente em Python, além do modelo em Octave/MATLAB usado na validação do core:
 
 ```python
 import numpy as np
@@ -302,6 +303,8 @@ xyz = ip.run(theta=[10, 20, 30, 40, 50, 60], delta=np.zeros(28))
 print(xyz)        # esperado: [633.3956  223.13808 -476.5874 ]
 ```
 
+O script de calibração ([`Software32/Calculo_erros`](Software32), seção 6) usa exatamente este mapa de registradores.
+
 ### Várias poses (exemplo, não medido)
 
 Como cada START processa uma pose, o software troca os ponteiros a cada pose. Cada pose usa um **passo de 32 bytes** em `theta` e **16 bytes** em `saida`. Esse preenchimento evita que uma rajada cruze a fronteira de 4 KB, o que aconteceria com passos de 24 e 12 bytes.
@@ -327,43 +330,96 @@ def run_batch(ip, thetas, delta):            # thetas: (N, 6)
 
 ## 6. Calibração com LM e PSO
 
-O IP é o avaliador da cinemática direta para os dois otimizadores, que ficam no PS (Python). Os dados de calibração são as posições medidas pelo laser tracker (550 poses no conjunto de dados do projeto).
+O IP é o avaliador da cinemática direta para os dois otimizadores, que ficam no PS (Python, JupyterLab). O script **`Calculo_erros`** executa o experimento completo e compara três situações sobre as mesmas poses: **HW nominal** (δ = 0), **HW + PSO** e **HW + LM**.
 
-| | **Levenberg-Marquardt (LM)** | **PSO** |
+### Dados oficiais de calibração
+
+Os dados oficiais são os do arquivo **`Robot Commands and Measurements.mat`**, na raiz do repositório (550 poses no conjunto do projeto).
+
+| Variável | Conteúdo | Como é usada |
 |---|---|---|
-| **Tipo** | local, baseado em gradiente | global, baseado em população |
-| **Formulação** | mínimos quadrados sobre os resíduos `(mx−X, my−Y, mz−Z)` de todas as poses | minimiza o erro médio euclidiano entre medido e calculado |
-| **Uso da FK** | Jacobiana por diferenças finitas: **29 avaliações** do conjunto de poses por iteração (1 + 28 perturbações) | 1 avaliação do conjunto de poses por partícula e por iteração |
-| **Ponto de partida** | modelo nominal (`δ = 0`) ou o resultado do PSO | partículas em torno de `δ = 0`, limitadas por tolerâncias físicas |
+| `RobotCommands` | comandos de junta, `n × 6`, em graus | vira `θ1..θ6` (pré-processamento abaixo) |
+| `Measurements` | matrizes 4×4 do laser tracker, uma por pose | a posição medida (X, Y, Z em mm) é a coluna de translação `[0..2, 3]`, arredondada a 3 casas |
+
+Pré-processamento dos ângulos (`process_robot_commands`), como na seção 2 (o IP não aplica offsets):
+
+```
+θ1 = cmd1      θ2 = cmd2 − 90      θ3 = cmd3 + cmd2      θ4 = cmd4      θ5 = cmd5      θ6 = cmd6
+```
+
+### Fluxo do script
+
+```
+[1/3] HW nominal (δ = 0)  →  [2/3] HW + PSO  →  [3/3] HW + LM  →  tabela comparativa, arquivos e gráficos
+```
+
+| Função | O que faz |
+|---|---|
+| `process_robot_commands`, `extract_measurements` | leem o `.mat` e geram `theta` (`n×6`) e a posição real `real_xyz` (`n×3`), em float32 |
+| `run_ip_batch` | para cada pose, grava `θ` no buffer, dá START, espera o DONE e lê X, Y, Z. Timeout de 2 s por pose, com reset do IP e erro explícito se travar |
+| `calcular_erros` | erro euclidiano por pose `√Σ(real − calc)²`, com média, máximo, mínimo e desvio padrão |
+| `otimizar_pso_fpga` | PSO próprio, com a função de custo avaliada no IP |
+| `residual_lm` | resíduos `(real − calc)` achatados em um vetor de `3 × poses` valores, para o `least_squares` do SciPy |
 
 ### Configuração do PSO
 
-- **Limites por tipo de parâmetro:** ±3° nos parâmetros angulares e ±5 mm nos lineares (tolerâncias realistas de montagem).
-- **Inicialização gaussiana** centrada em `δ = 0` com σ = 10% do limite, em vez de uniforme (as partículas começam perto do modelo nominal).
-- **Fator de constrição de Clerc** (c1 = c2 = 2,05), com 80 partículas e 800 iterações.
+| Parâmetro | Valor |
+|---|---|
+| Partículas × iterações | **25 × 40** (1025 avaliações do lote de poses no total) |
+| Espaço de busca | **±2,0** (graus ou mm) em torno do nominal, igual para os 28 parâmetros |
+| Inicialização | uniforme em `[−2, +2]`; a partícula 0 começa no nominal (`δ = 0`) |
+| Velocidade inicial | uniforme em `±0,2 × limite` |
+| Inércia | decai linearmente de **0,9** a **0,4** |
+| Coeficientes | `c1 = c2 = 1,6` |
+| Restrição | posições limitadas (`clip`) ao espaço de busca |
+| Reprodutibilidade | semente fixa (`seed = 42`) |
+| Função de custo | erro euclidiano **médio** sobre todas as poses |
 
-### Combinação dos dois métodos
+### Configuração do LM
 
-O PSO explora o espaço de parâmetros sem precisar de gradiente. O LM refina localmente a partir de uma boa solução inicial e converge em poucas iterações. Os dois usam a mesma função de avaliação, então o mesmo IP atende a ambos.
+| Parâmetro | Valor |
+|---|---|
+| Função | `scipy.optimize.least_squares(method="lm")` |
+| Ponto inicial | `δ = 0` (modelo nominal) |
+| Resíduos | `real − calc` de todas as poses (X, Y, Z), em um vetor |
+| Passo da Jacobiana | `diff_step = 1e-2` (diferenças finitas) |
+| Tolerâncias | `xtol = ftol = gtol = 1e-8` |
+| Limite de avaliações | `max_nfev = 200` |
 
-### Custo computacional de cada método (estimativa só do core a 180 MHz)
+### Saídas do script
 
-| Método | Avaliações da FK | Tempo no core |
-|---|---|---|
-| PSO (80 partículas × 800 iterações × 550 poses) | 35,2 milhões | ≈ **7,9 min** |
-| LM, por iteração (29 × 550 poses) | 15 950 | ≈ **0,21 s** |
-
-Esses números não incluem o overhead do software por START. Como o IP processa **uma pose por START**, esse overhead tende a dominar (veja [8.4](#84-pontos-a-verificar) e o [Roadmap](#12-roadmap)).
+| Arquivo | Conteúdo |
+|---|---|
+| `Vivado_Kria_nominal.txt` | X, Y, Z calculados pelo IP com `δ = 0` |
+| `Vivado_Kria_PSO.txt` / `Vivado_Kria_LM.txt` | X, Y, Z calculados com o `δ` de cada método |
+| `Vivado_Kria_delta_PSO.txt` / `Vivado_Kria_delta_LM.txt` | os 28 parâmetros calibrados |
+| `comparacao_calibracao_hw.png` | 3 gráficos: erro por pose, estatísticas (média, máximo, desvio) e convergência PSO vs. LM |
 
 ### Resultados da calibração
 
-_(preencher com os resultados do projeto)_
+Preencha com a tabela que o script imprime ao final:
 
-| | Erro inicial (δ = 0) | Erro final | Nº de avaliações | Tempo |
-|---|---|---|---|---|
-| PSO | | | | |
-| LM | | | | |
-| PSO → LM | | | | |
+| Método | Erro médio (mm) | Erro máx. (mm) | Desvio (mm) | Redução | Avaliações | Tempo de otimização |
+|---|---|---|---|---|---|---|
+| HW nominal | | | | — | — | — |
+| HW + PSO | | | | | | |
+| HW + LM | | | | | | |
+
+### Custo computacional (estimativa só do core a 180 MHz)
+
+| Método | Avaliações da FK | Tempo no core |
+|---|---|---|
+| PSO (1025 avaliações do lote × 550 poses) | 563 750 | ≈ **7,6 s** |
+| LM (no máximo 200 avaliações × 550 poses) | 110 000 | ≈ **1,5 s** |
+
+Esses valores não incluem o overhead do software por START. Com os ≈ 0,04 ms por execução medidos nos testes de bancada, o PSO iria a ≈ 23 s e o LM a ≈ 4 s, e o `Tempo de otimização` que o script imprime é a medida real.
+
+### Pontos de atenção do script
+
+1. **Passo da Jacobiana abaixo do limiar do CORDIC.** Com `δ = 0` como ponto inicial, o método `lm` do SciPy perturba cada parâmetro em `diff_step = 0,01`. Esse passo é menor que os ~0,11° abaixo dos quais o CORDIC retorna `sin = 0` ([8.2](#82-cordic-zera-ângulos-pequenos)), então as colunas da Jacobiana de **δ0, δ1, δ2 e δ11** saem **nulas** e o LM não consegue calibrá-los. A correção robusta é a do CORDIC. Mesmo com ela, um passo de 0,01 produz uma variação de ~0,1 mm, da ordem do erro aritmético do hardware (~0,03 mm), o que deixa a Jacobiana ruidosa.
+2. **`max_nfev = 200` limita o LM a poucas iterações.** No método `lm` do SciPy, a contagem de avaliações inclui as chamadas da Jacobiana numérica (28 por iteração, mais 1 do resíduo). Na prática, 200 avaliações equivalem a cerca de 6 a 7 iterações. Confira `res_lm.nfev` e `res_lm.status` e aumente `max_nfev` se o LM terminar por limite de avaliações.
+3. **Clock fixado em 100 MHz.** O script executa `Clocks.fclk0_mhz = 100`. Se o bitstream foi fechado em timing a 180 MHz, ajuste essa linha para o valor de operação.
+4. **Overhead por pose.** `run_ip_batch` regrava os três ponteiros e dá flush no buffer de θ a cada pose. Como os ponteiros não mudam, eles podem ser gravados uma vez por lote, e os θ de todas as poses podem ficar pré-carregados em um buffer com passo de 32 bytes (veja o exemplo da seção 5), trocando só o ponteiro.
 
 ---
 
@@ -379,13 +435,13 @@ _(inserir aqui o erro máximo e o erro médio obtidos nessa comparação, no con
 
 ### 7.2 Simulação do core (GHDL)
 
-O testbench [`sim/tb_cinematica_ref.vhd`](sim/tb_cinematica_ref.vhd) roda 4 casos com START de 1 ciclo e imprime X, Y, Z em hexadecimal. O período do clock no testbench é 10 ns, e a contagem de ciclos não depende da frequência.
+O testbench [`Testbench/tb_cinematica_ref.vhd`](Testbench/tb_cinematica_ref.vhd) roda 4 casos com START de 1 ciclo e imprime X, Y, Z em hexadecimal. O período do clock no testbench é 10 ns, e a contagem de ciclos não depende da frequência.
 
 ```bash
 ghdl -a --std=93c -fsynopsys -fexplicit -frelaxed \
      fpupack.vhd matriz_types_pkg.vhd addsubfsm_v6.vhd multiplierfsm_v2.vhd decFP.vhd \
      cordic_sincos.vhd MatrizFull.vhd MatrizPadrao_DevenitH.vhd MatrizHayati.vhd \
-     GeraMatrizes.vhd MulMatriz3x4.vhd CinematicaDireta_Top.vhd sim/tb_cinematica_ref.vhd
+     GeraMatrizes.vhd MulMatriz3x4.vhd CinematicaDireta_Top.vhd Testbench/tb_cinematica_ref.vhd
 ghdl -e --std=93c -fsynopsys -fexplicit -frelaxed tb_cinematica_ref
 ghdl -r --std=93c -fsynopsys -fexplicit -frelaxed tb_cinematica_ref --stop-time=1ms
 ```
@@ -436,7 +492,7 @@ when output =>
 Em `cordic_sincos.vhd`, ângulos com expoente ≤ `bias_MIN` (|ângulo| menor que cerca de **0,11°**) retornam `sin = 0` e `cos = 1`. Isso afeta a calibração de duas formas:
 
 - Para os parâmetros cujo ângulo é **só o δ** (δ0, δ1, δ2 e δ11), variações menores que ~0,11° **não têm nenhum efeito** em X, Y, Z (erro de até ~1 mm a 600 mm de braço).
-- No **LM**, um passo de diferenças finitas pequeno (menor que ~0,1°) gera **colunas nulas na Jacobiana** para esses parâmetros, e o algoritmo não consegue atualizá-los. No PSO, o efeito é uma região plana da função objetivo.
+- No **LM**, um passo de diferenças finitas pequeno (menor que ~0,1°) gera **colunas nulas na Jacobiana** para esses parâmetros, e o algoritmo não consegue atualizá-los. O script `Calculo_erros` cai nesse caso (`diff_step = 1e-2` a partir de `δ = 0`, seção 6). No PSO, o efeito é uma região plana da função objetivo.
 
 Sugestão, validada em simulação: baixar o limiar do atalho.
 
@@ -445,7 +501,7 @@ Sugestão, validada em simulação: baixar o limiar do atalho.
 if Ain(FP_WIDTH-2 DOWNTO FRAC_WIDTH) <= "01101011" then      -- ~ 2^-20 rad
 ```
 
-Com essa troca, o caso C passa a ter erro máximo de 0,23 mm contra o modelo (antes 2,6 mm), e os casos A, B e D não mudam. Sem a correção, use passos de diferenças finitas de pelo menos ~0,2° para os parâmetros angulares.
+Com essa troca, o caso C passa a ter erro máximo de 0,23 mm contra o modelo (antes 2,6 mm), e os casos A, B e D não mudam. Sem a correção, esses quatro parâmetros ficam sem calibração pelo LM no ponto inicial `δ = 0`.
 
 ### 8.3 Precisão aritmética
 
@@ -454,7 +510,7 @@ Contra o modelo em float64, o hardware tem diferenças da ordem de **0,03 mm** e
 ### 8.4 Pontos a verificar
 
 - **Unidade das constantes da ferramenta.** `C_A7_T0 = 0,082479` e `C_A7_T1 = −0,251255` (em `GeraMatrizes.vhd`) parecem estar em **metros**, enquanto todo o resto do modelo está em **mm**. Se a ferramenta deveria ter 82,479 mm e −251,255 mm, essas duas constantes estão 1000× menores. Confirme com o modelo nominal.
-- **Uma pose por START.** O laço sobre as poses está no software. No PSO completo, o overhead por START (≈ 0,04 ms medidos) em 35,2 milhões de avaliações dá ≈ 23 min, contra ≈ 7,9 min só de core.
+- **Uma pose por START.** O laço sobre as poses está no software. No PSO configurado (25 × 40, 563 750 avaliações da FK), o overhead por START (≈ 0,04 ms medidos) dá ≈ 23 s, contra ≈ 7,6 s só de core.
 - **Sem interrupção e sem AXI-Stream.** O fim do cálculo é detectado por polling do STATUS.
 - **`CTRL.RESET` não reinicia os masters.** Ele reinicia só o core e a FSM do IP. Se uma transação AXI travar, só o `aresetn` destrava.
 - **Coerência de cache.** Sem `flush()`/`invalidate()` (ou sem HPC) o IP lê dados velhos e o PS lê resultados velhos.
@@ -466,7 +522,7 @@ Contra o modelo em float64, o hardware tem diferenças da ordem de **0,03 mm** e
 
 O código é parametrizado por `FRAC_WIDTH` e `EXP_WIDTH`. A variante de 27 bits usa **1 sinal + 8 expoente + 18 fração**: o mesmo alcance dinâmico do float32 (bias 127) com 5 bits a menos de mantissa. Não houve síntese, então **não há medida de área, e os resultados abaixo vêm só de simulação**.
 
-Os arquivos já alterados estão em [`fp27/`](fp27). Eles devem ser usados no lugar dos originais de mesmo nome:
+Os arquivos já alterados estão em `Hardware27/` (sugestão de pasta, ao lado de `Hardware32/`). Eles devem ser usados no lugar dos originais de mesmo nome:
 
 | Arquivo | Alteração |
 |---|---|
@@ -520,34 +576,30 @@ Como o CORDIC continua com 23 iterações, vale reduzi-las para cerca de 18 e me
 ## 11. Estrutura do repositório
 
 ```
-.
+GITHUB/
 ├── README.md
-├── rtl/
-│   ├── Cinematica_Fanuc_IP32.vhd                           # top do IP (FSM + instâncias)
-│   ├── Cinematica_Fanuc_IP32_slave_lite_v1_0_S_AXI_CTRL.vhd
-│   ├── Cinematica_Fanuc_IP32_master_full_v1_0_M_AXI_IN.vhd
-│   ├── Cinematica_Fanuc_IP32_master_full_v1_0_M_AXI_OUT.vhd
-│   ├── Cinematica_HW_Test.vhd                              # adaptador vetores planos → arrays
-│   ├── CinematicaDireta_Top.vhd                            # core
-│   ├── GeraMatrizes.vhd
-│   ├── MatrizFull.vhd · MatrizPadrao_DevenitH.vhd · MatrizHayati.vhd
-│   ├── MulMatriz3x4.vhd
-│   ├── cordic_sincos.vhd · decFP.vhd · addsubfsm_v6.vhd · multiplierfsm_v2.vhd
-│   └── fpupack.vhd · matriz_types_pkg.vhd · entities.vhd
-├── fp27/                                                    # variante de 27 bits (5 arquivos)
-├── sim/
-│   └── tb_cinematica_ref.vhd                               # testbench com 4 vetores de referência
-├── validacao/                                              # scripts Octave/MATLAB (HW vs SW)
-├── sw/
-│   └── cinematica_sw_ref.py                                # modelo em software (float64/float32)
-└── notebooks/                                              # Jupyter: teste do IP, PSO e LM
+├── Robot Commands and Measurements.mat      # dados oficiais de calibração
+├── Hardware32/                              # RTL VHDL e IP AXI (versão float32)
+├── Software32/                              # Python/Jupyter: Calculo_erros e modelo de referência
+├── Testbench/                               # testbench VHDL e scripts Octave/MATLAB de validação
+└── Resultados/                              # saídas da calibração (Vivado_Kria_*.txt e gráficos)
 ```
+
+Conteúdo sugerido de cada pasta:
+
+| Pasta | Arquivos |
+|---|---|
+| `Hardware32/` | `Cinematica_Fanuc_IP32.vhd`, `..._S_AXI_CTRL.vhd`, `..._M_AXI_IN.vhd`, `..._M_AXI_OUT.vhd`, `Cinematica_HW_Test.vhd`, `CinematicaDireta_Top.vhd`, `GeraMatrizes.vhd`, `MatrizFull.vhd`, `MatrizPadrao_DevenitH.vhd`, `MatrizHayati.vhd`, `MulMatriz3x4.vhd`, `cordic_sincos.vhd`, `decFP.vhd`, `addsubfsm_v6.vhd`, `multiplierfsm_v2.vhd`, `fpupack.vhd`, `matriz_types_pkg.vhd`, `entities.vhd` e os arquivos `design_1.bit` / `design_1.hwh` |
+| `Software32/` | `Calculo_erros` (script de calibração e comparação), `cinematica_sw_ref.py` (modelo de referência) |
+| `Testbench/` | `tb_cinematica_ref.vhd` e os scripts Octave/MATLAB da comparação hardware vs software |
+| `Resultados/` | `Vivado_Kria_nominal.txt`, `Vivado_Kria_PSO.txt`, `Vivado_Kria_LM.txt`, `Vivado_Kria_delta_PSO.txt`, `Vivado_Kria_delta_LM.txt`, `comparacao_calibracao_hw.png` |
 
 ---
 
 ## 12. Roadmap
 
 - [ ] Corrigir o atalho de ângulos pequenos no CORDIC ([8.2](#82-cordic-zera-ângulos-pequenos)) e confirmar as constantes da ferramenta ([8.4](#84-pontos-a-verificar)).
+- [ ] Ajustar o script de calibração: `max_nfev` do LM, passo da Jacobiana e ponteiros gravados uma vez por lote ([seção 6](#pontos-de-atenção-do-script)).
 - [ ] Laço sobre `num_poses` dentro do IP (leitura e escrita em rajada), eliminando o overhead por pose. É o maior ganho esperado para o PSO e para a Jacobiana do LM.
 - [ ] Mais de uma instância do core em paralelo, para processar várias poses ao mesmo tempo.
 - [ ] Porta de **interrupção** (`irq`) no fim do cálculo, no lugar do polling.
@@ -571,5 +623,5 @@ Como o CORDIC continua com 23 iterações, vale reduzi-las para cerca de 18 e me
 
 ---
 
-**Autor:** Bienvenido Esono Mengue Ebang · Engenharia Eletrônica, Universidade de Brasília (UnB)
+**Autor:** Bienvenido Esono Mengue Ebang · Engenharia Eletrônica
 **Plataforma:** Xilinx Kria KR260 · **Ferramentas:** Vivado 2024.2, PYNQ/JupyterLab, GHDL, Octave/MATLAB
