@@ -1,0 +1,308 @@
+import time
+import numpy as np
+import scipy.io
+import matplotlib.pyplot as plt
+from scipy.optimize import least_squares
+from pynq import Overlay, allocate, MMIO, Clocks
+
+# ============================================================
+# CONFIGURAÇÕES
+# ============================================================
+
+BIT_FILE = "design_1.bit"
+MAT_FILE = "Robot Commands and Measurements.mat"
+
+# Parâmetros do PSO
+PSO_PARTICULAS = 25
+PSO_ITERACOES  = 40
+PSO_LIMITE     = 2.0   # busca em [-2.0, +2.0] (graus/mm) ao redor do nominal
+
+# ============================================================
+# FUNÇÕES PARA LER O .MAT
+# ============================================================
+
+def process_robot_commands(RobotCommands):
+    Th1 = RobotCommands[:, 0]
+    Th2_original = RobotCommands[:, 1]
+    Th3 = RobotCommands[:, 2] + Th2_original
+    Th2 = RobotCommands[:, 1] - 90
+    Th4 = RobotCommands[:, 3]
+    Th5 = RobotCommands[:, 4]
+    Th6 = RobotCommands[:, 5]
+    return np.column_stack((Th1, Th2, Th3, Th4, Th5, Th6)).astype(np.float32)
+
+def extract_measurements(Measurements):
+    Mx = np.round(Measurements[0, 3, :], 3).flatten()
+    My = np.round(Measurements[1, 3, :], 3).flatten()
+    Mz = np.round(Measurements[2, 3, :], 3).flatten()
+    return Mx.astype(np.float32), My.astype(np.float32), Mz.astype(np.float32)
+
+# ============================================================
+# FUNÇÕES DO IP VHDL (Cinematica_Fanuc_IP32)
+# ============================================================
+
+CTRL, STATUS, PTR_THETA, PTR_DELTA, PTR_OUT = 0x00, 0x04, 0x08, 0x0C, 0x10
+
+def run_ip_batch(mmio, theta_all, delta, buf_theta, buf_delta, buf_out, timeout=2.0):
+    num_poses = theta_all.shape[0]
+    calc_xyz = np.empty((num_poses, 3), dtype=np.float32)
+
+    buf_delta[:] = delta.astype(np.float32)
+    buf_delta.flush()
+
+    ptr_th = int(buf_theta.physical_address)
+    ptr_dl = int(buf_delta.physical_address)
+    ptr_ot = int(buf_out.physical_address)
+
+    t0 = time.perf_counter()
+
+    for i in range(num_poses):
+        buf_theta[:] = theta_all[i]
+        buf_theta.flush()
+
+        mmio.write(PTR_THETA, ptr_th)
+        mmio.write(PTR_DELTA, ptr_dl)
+        mmio.write(PTR_OUT,   ptr_ot)
+
+        mmio.write(CTRL, 0)
+        mmio.write(CTRL, 1)
+
+        t_pose = time.perf_counter()
+        while not (mmio.read(STATUS) & 1):
+            if time.perf_counter() - t_pose > timeout:
+                mmio.write(CTRL, 2); time.sleep(0.01); mmio.write(CTRL, 0)
+                st = mmio.read(STATUS)
+                raise RuntimeError(f"Timeout na pose {i}. STATUS=0x{st:08X}")
+
+        mmio.write(CTRL, 0)
+        buf_out.invalidate()
+        calc_xyz[i] = buf_out
+
+    return calc_xyz, (time.perf_counter() - t0)
+
+def calcular_erros(real_xyz, calc_xyz):
+    erro_pose = np.sqrt(np.sum((real_xyz - calc_xyz) ** 2, axis=1))
+    return {
+        "por_pose": erro_pose,
+        "medio": float(np.mean(erro_pose)),
+        "maximo": float(np.max(erro_pose)),
+        "minimo": float(np.min(erro_pose)),
+        "desvio": float(np.std(erro_pose))
+    }
+
+# ============================================================
+# OTIMIZADOR PSO (PARTICLE SWARM OPTIMIZATION) + FPGA
+# ============================================================
+
+def otimizar_pso_fpga(obj_func, dim, n_particulas=25, n_iter=40, limite=2.0, seed=42):
+    rng = np.random.default_rng(seed)
+
+    # Inicializa enxame (inclui a origem zero na partícula 0)
+    pos = rng.uniform(-limite, limite, size=(n_particulas, dim))
+    pos[0] = np.zeros(dim)
+    vel = rng.uniform(-0.2 * limite, 0.2 * limite, size=(n_particulas, dim))
+
+    pbest_pos = pos.copy()
+    pbest_val = np.array([obj_func(p) for p in pos])
+
+    gbest_idx = int(np.argmin(pbest_val))
+    gbest_pos = pbest_pos[gbest_idx].copy()
+    gbest_val = float(pbest_val[gbest_idx])
+
+    hist_erro = [gbest_val]
+    hist_evals = [n_particulas]
+    total_evals = n_particulas
+
+    w_max, w_min = 0.9, 0.4
+    c1, c2 = 1.6, 1.6
+
+    for it in range(n_iter):
+        w = w_max - (w_max - w_min) * (it / max(1, n_iter - 1))
+        r1 = rng.random((n_particulas, dim))
+        r2 = rng.random((n_particulas, dim))
+
+        vel = w * vel + c1 * r1 * (pbest_pos - pos) + c2 * r2 * (gbest_pos - pos)
+        pos = np.clip(pos + vel, -limite, limite)
+
+        for i in range(n_particulas):
+            val = obj_func(pos[i])
+            total_evals += 1
+            if val < pbest_val[i]:
+                pbest_val[i] = val
+                pbest_pos[i] = pos[i].copy()
+                if val < gbest_val:
+                    gbest_val = val
+                    gbest_pos = pos[i].copy()
+
+        hist_erro.append(gbest_val)
+        hist_evals.append(total_evals)
+
+    return gbest_pos, gbest_val, total_evals, hist_evals, hist_erro
+
+# ============================================================
+# PROGRAMA PRINCIPAL
+# ============================================================
+
+Clocks.fclk0_mhz = 100
+overlay = Overlay(BIT_FILE)
+
+nome_ip = [n for n in overlay.ip_dict if "fanuc" in n.lower() or "cinematica" in n.lower()][0]
+info_ip = overlay.ip_dict[nome_ip]
+mmio = MMIO(info_ip["phys_addr"], info_ip["addr_range"])
+print(f"[INFO] IP carregado: {nome_ip} @ {hex(info_ip['phys_addr'])}")
+
+data = scipy.io.loadmat(MAT_FILE)
+theta = process_robot_commands(data["RobotCommands"])
+mx, my, mz = extract_measurements(data["Measurements"])
+real_xyz = np.column_stack((mx, my, mz))
+
+num_poses = theta.shape[0]
+num_parametros = 28
+
+buffer_theta = allocate(shape=(6,),  dtype=np.float32)
+buffer_delta = allocate(shape=(28,), dtype=np.float32)
+buffer_out   = allocate(shape=(3,),  dtype=np.float32)
+
+try:
+    # 1) ANTES DA CALIBRAÇÃO (HW NOMINAL)
+    delta0 = np.zeros(num_parametros, dtype=np.float64)
+    print("[1/3] Executando HW Nominal...")
+    nominal_xyz, tempo_nom = run_ip_batch(mmio, theta, delta0, buffer_theta, buffer_delta, buffer_out)
+    erro_nominal = calcular_erros(real_xyz, nominal_xyz)
+
+    # 2) CALIBRAÇÃO COM PSO (HW + PSO)
+    print("[2/3] Executando calibração HW + PSO...")
+    def custo_pso(delta):
+        calc_xyz, _ = run_ip_batch(mmio, theta, delta, buffer_theta, buffer_delta, buffer_out)
+        return float(np.mean(np.sqrt(np.sum((real_xyz - calc_xyz) ** 2, axis=1))))
+
+    t0_pso = time.perf_counter()
+    delta_pso, _, evals_pso, hist_evals_pso, hist_erro_pso = otimizar_pso_fpga(
+        custo_pso,
+        dim=num_parametros,
+        n_particulas=PSO_PARTICULAS,
+        n_iter=PSO_ITERACOES,
+        limite=PSO_LIMITE
+    )
+    tempo_total_pso = time.perf_counter() - t0_pso
+    pso_xyz, tempo_inf_pso = run_ip_batch(mmio, theta, delta_pso, buffer_theta, buffer_delta, buffer_out)
+    erro_pso = calcular_erros(real_xyz, pso_xyz)
+
+    # 3) CALIBRAÇÃO COM LEVENBERG-MARQUARDT (HW + LM)
+    print("[3/3] Executando calibração HW + LM...")
+    hist_evals_lm = []
+    hist_erro_lm  = []
+    melhor_lm_atual = [erro_nominal["medio"]]
+    contador_lm = [0]
+
+    def residual_lm(delta):
+        calc_xyz, _ = run_ip_batch(mmio, theta, delta, buffer_theta, buffer_delta, buffer_out)
+        err_med = float(np.mean(np.sqrt(np.sum((real_xyz - calc_xyz) ** 2, axis=1))))
+        contador_lm[0] += 1
+        if err_med < melhor_lm_atual[0]:
+            melhor_lm_atual[0] = err_med
+        hist_evals_lm.append(contador_lm[0])
+        hist_erro_lm.append(melhor_lm_atual[0])
+        return (real_xyz - calc_xyz).flatten().astype(np.float64)
+
+    t0_lm = time.perf_counter()
+    res_lm = least_squares(
+        residual_lm,
+        delta0,
+        method="lm",
+        max_nfev=200,
+        diff_step=1e-2,
+        xtol=1e-8,
+        ftol=1e-8,
+        gtol=1e-8
+    )
+    tempo_total_lm = time.perf_counter() - t0_lm
+    delta_lm = res_lm.x
+    lm_xyz, tempo_inf_lm = run_ip_batch(mmio, theta, delta_lm, buffer_theta, buffer_delta, buffer_out)
+    erro_lm = calcular_erros(real_xyz, lm_xyz)
+
+    # ========================================================
+    # TABELA COMPARATIVA NO TERMINAL
+    # ========================================================
+    red_pso = ((erro_nominal["medio"] - erro_pso["medio"]) / erro_nominal["medio"]) * 100
+    red_lm  = ((erro_nominal["medio"] - erro_lm["medio"])  / erro_nominal["medio"]) * 100
+
+    print("\n" + "=" * 88)
+    print("        COMPARAÇÃO DE CALIBRAÇÃO NA FPGA (KRIA KR260 - IP VHDL 32-BIT)")
+    print("=" * 88)
+    print(f"{'Método':<18} | {'Erro Médio (mm)':<15} | {'Erro Máx (mm)':<14} | {'Desvio (mm)':<12} | {'Redução':<9} | {'Tempo Otim.':<11}")
+    print("-" * 88)
+    print(f"{'HW Nominal':<18} | {erro_nominal['medio']:<15.5f} | {erro_nominal['maximo']:<14.5f} | {erro_nominal['desvio']:<12.5f} | {'---':<9} | {'---':<11}")
+    print(f"{'HW + PSO':<18} | {erro_pso['medio']:<15.5f} | {erro_pso['maximo']:<14.5f} | {erro_pso['desvio']:<12.5f} | {red_pso:>6.2f} %  | {tempo_total_pso:>7.2f} s")
+    print(f"{'HW + LM':<18} | {erro_lm['medio']:<15.5f} | {erro_lm['maximo']:<14.5f} | {erro_lm['desvio']:<12.5f} | {red_lm:>6.2f} %  | {tempo_total_lm:>7.2f} s")
+    print("=" * 88)
+
+    # Salva os resultados em arquivos .txt
+    np.savetxt("Vivado_Kria_nominal.txt", nominal_xyz, fmt="%.8f")
+    np.savetxt("Vivado_Kria_PSO.txt",     pso_xyz,     fmt="%.8f")
+    np.savetxt("Vivado_Kria_LM.txt",      lm_xyz,      fmt="%.8f")
+    np.savetxt("Vivado_Kria_delta_PSO.txt", delta_pso,   fmt="%.8f")
+    np.savetxt("Vivado_Kria_delta_LM.txt",  delta_lm,    fmt="%.8f")
+
+    # ========================================================
+    # PLOTAGEM DOS GRÁFICOS COMPARATIVOS
+    # ========================================================
+    plt.style.use("seaborn-v0_8-whitegrid")
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.2), dpi=140)
+    poses_idx = np.arange(1, num_poses + 1)
+
+    # --- Gráfico 1: Erro por pose ---
+    ax1 = axes[0]
+    ax1.plot(poses_idx, erro_nominal["por_pose"], "o--", color="#d9534f", alpha=0.85, markersize=4, label="HW Nominal")
+    ax1.plot(poses_idx, erro_pso["por_pose"],     "s-",  color="#f0ad4e", alpha=0.90, markersize=4, label="HW + PSO")
+    ax1.plot(poses_idx, erro_lm["por_pose"],      "^-",  color="#2ca02c", alpha=0.95, markersize=4, label="HW + LM")
+    ax1.set_title("Erro Euclidiano por Pose", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("Índice da Pose")
+    ax1.set_ylabel("Erro de Posicionamento (mm)")
+    ax1.legend(loc="best")
+
+    # --- Gráfico 2: Métricas estatísticas (Barras agrupadas) ---
+    ax2 = axes[1]
+    categorias = ["Erro Médio", "Erro Máximo", "Desvio Padrão"]
+    vals_nom = [erro_nominal["medio"], erro_nominal["maximo"], erro_nominal["desvio"]]
+    vals_pso = [erro_pso["medio"],     erro_pso["maximo"],     erro_pso["desvio"]]
+    vals_lm  = [erro_lm["medio"],      erro_lm["maximo"],      erro_lm["desvio"]]
+    x = np.arange(len(categorias))
+    largura = 0.26
+    b1 = ax2.bar(x - largura, vals_nom, largura, color="#d9534f", label="HW Nominal")
+    b2 = ax2.bar(x,           vals_pso, largura, color="#f0ad4e", label="HW + PSO")
+    b3 = ax2.bar(x + largura, vals_lm,  largura, color="#2ca02c", label="HW + LM")
+    for barras in (b1, b2, b3):
+        for bar in barras:
+            h = bar.get_height()
+            ax2.annotate(f"{h:.2f}",
+                         xy=(bar.get_x() + bar.get_width() / 2, h),
+                         xytext=(0, 3), textcoords="offset points",
+                         ha="center", va="bottom", fontsize=8)
+    ax2.set_title("Comparação Estatística dos Erros", fontsize=11, fontweight="bold")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(categorias)
+    ax2.set_ylabel("Erro (mm)")
+    ax2.legend(loc="best")
+
+    # --- Gráfico 3: Convergência PSO vs LM ---
+    ax3 = axes[2]
+    ax3.plot(hist_evals_pso, hist_erro_pso, "-", color="#f0ad4e", linewidth=2.2,
+             label=f"HW + PSO ({tempo_total_pso:.2f}s | {evals_pso} evals)")
+    ax3.plot(hist_evals_lm,  hist_erro_lm,  "-", color="#2ca02c", linewidth=2.2,
+             label=f"HW + LM ({tempo_total_lm:.2f}s | {res_lm.nfev} evals)")
+    ax3.set_title("Convergência: PSO vs. Levenberg-Marquardt", fontsize=11, fontweight="bold")
+    ax3.set_xlabel("Avaliações do Lote na FPGA")
+    ax3.set_ylabel("Melhor Erro Médio (mm)")
+    ax3.legend(loc="best")
+
+    plt.tight_layout()
+    plt.savefig("comparacao_calibracao_hw.png", dpi=300)
+    plt.show()
+    print("\n[INFO] Gráfico salvo em alta resolução: comparacao_calibracao_hw.png")
+
+finally:
+    buffer_theta.freebuffer()
+    buffer_delta.freebuffer()
+    buffer_out.freebuffer()
+    print("[INFO] Buffers liberados.")
