@@ -52,10 +52,24 @@ Para atingir alto desempenho e execução embarcada, o processamento foi partici
 
 ### 🧪 Validação do Hardware via Testbench (Octave vs. Vivado — 550 Poses)
 
-A validação numérica da cinemática direta implementada em ponto flutuante (32 bits) foi realizada comparando a saída do testbench VHDL (`tb_Cinematica_550.vhd`) com a referência analítica no GNU Octave para **550 poses**, atingindo **RMSE Euclidiano de 0,9106 mm** e **zero ocorrências de Overflow/NaN/Inf**.
 
-#### Métricas de Erro e Resumo da Simulação
-![Métricas de Erro Testbench](Resultados/26iter2.png)
+Comparação numérica da cinemática direta entre o modelo de referência em software (**GNU Octave**) e o hardware sintetizável (**VHDL / Vivado**) para um conjunto de **550 poses** (`0` ocorrências de Overflow/NaN/Inf):
+
+| Categoria | Métrica | Valor Obtido |
+| :--- | :--- | :---: |
+| **Erro Médio por Eixo** | Erro Médio em X | `0,0053 mm` |
+| | Erro Médio em Y | `0,5723 mm` |
+| | Erro Médio em Z | `0,4975 mm` |
+| **RMSE (Raiz do Erro Quadrático Médio)** | RMSE em X | `0,0144 mm` |
+| | RMSE em Y | `0,6652 mm` |
+| | RMSE em Z | `0,6216 mm` |
+| | **RMSE Euclidiano Total** | **`0,9106 mm`** |
+| **Estatísticas Euclidianas** | Erro Euclidiano Médio | `0,8500 mm` |
+| | Erro Euclidiano Máximo | `1,5544 mm` |
+| | Desvio Padrão do Erro ($\sigma$) | `0,3267 mm` |
+| **Erro Relativo** | Erro Relativo Médio | `0,1435 %` |
+| | Erro Relativo Máximo | `0,3307 %` |
+| **Taxa de Precisão** | **Poses com Erro < 1,0 mm** | **`351 de 550 (63,82 %)`** |
 
 #### Análise Gráfica do Erro e Espaço de Trabalho 3D
 ![Gráficos de Validação Hardware vs Software](Resultados/grafico_validacao_vivado.png)
@@ -83,7 +97,7 @@ A validação numérica da cinemática direta implementada em ponto flutuante (3
 ---
 
 ### ⚡ Consumo de Potência (SW, HW e Total no Dispositivo)
-![Análise de Potência](Resultados/Pasted%20image%20(14).png
+![Análise de Potência](Resultados/Pasted%20image%20(14).png)
 
 ---
 
