@@ -46,6 +46,15 @@ Para atingir alto desempenho e execução embarcada, o processamento foi partici
 2. Abra o ambiente **Jupyter Notebook** na placa.
 3. Execute o script/notebook principal para carregar o overlay no FPGA e rodar a calibração via Levenberg-Marquardt.
 
+
+## 📊 Resultados e Arquitetura
+
+### Arquitetura do Sistema (PS + PL)
+![Arquitetura SoC FPGA](DiagBlock_Teste_ILA.png)
+
+### Convergência do Erro de Posicionamento (Levenberg-Marquardt)
+![Gráfico de Erro de Calibração](Comparacao.png)
+
 ---
 
 ## 👤 Autor
