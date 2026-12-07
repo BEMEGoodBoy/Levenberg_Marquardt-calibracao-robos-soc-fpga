@@ -1,4 +1,4 @@
-# Cinemática Direta do Fanuc 200iC em FPGA — IP RTL (VHDL) para Kria KR260
+# Cinemática Direta do Fanuc 200iC em SoC-FPGA — IP RTL (VHDL) para Kria KR260
  
 IP em **VHDL puro** que calcula a posição do TCP (X, Y, Z) do robô Fanuc 200iC a partir de 6 ângulos de junta e 28 parâmetros de calibração, em **ponto flutuante IEEE-754 de 32 bits**, com FPU própria (soma/subtração, multiplicação e CORDIC de seno/cosseno). O PS controla o IP por **AXI4-Lite**; o IP lê as entradas e grava as saídas na DDR por **dois masters AXI4**.
  
