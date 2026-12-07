@@ -50,10 +50,10 @@ Para atingir alto desempenho e execução embarcada, o processamento foi partici
 ## 📊 Resultados e Arquitetura
 
 ### Arquitetura do Sistema (PS + PL)
-![Arquitetura SoC FPGA](DiagBlock_Teste_ILA.png)
+![Arquitetura SoC FPGA](Resultados/DiagBlock_Teste_ILA.png)
 
 ### Convergência do Erro de Posicionamento (Levenberg-Marquardt)
-![Gráfico de Erro de Calibração](Comparacao.png)
+![Gráfico de Erro de Calibração](Resultados/Comparacao.png)
 
 ---
 
