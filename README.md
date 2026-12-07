@@ -43,15 +43,17 @@ Para atingir alto desempenho e execução embarcada, o processamento foi partici
 2. Adicione os arquivos `.vhd` localizados em `Hardware32/`.
 3. Realize a síntese, implementação e gere os arquivos `.bit` (bitstream) e `.hwh` (hardware handoff).
 
-### 2. Software (SoC / PYNQ)
+### 2. Validação e Simulação (`Validacao32/`)
+1. Execute `GeradorTeste.m` no **GNU Octave** ou **MATLAB** para gerar os vetores de teste binários (`poses.txt` e `deltas.txt`).
+2. Rode a simulação comportamental no **Vivado** utilizando `tb_Cinematica_550.vhd` para gerar `saida_vivado.txt`.
+3. Execute `Comparador.m` para calcular as métricas de erro (RMSE) e gerar os gráficos comparativos entre software e hardware.
+
+### 3. Software (SoC / PYNQ)
 1. Transfira os arquivos `.bit`, `.hwh` e o conteúdo da pasta `Software32/` para a placa SoC.
 2. Abra o ambiente **Jupyter Notebook** na placa.
 3. Execute o script/notebook principal para carregar o overlay no FPGA e rodar a calibração via Levenberg-Marquardt ou PSO.
 
-### 3. Validação e Simulação (`Validacao32/`)
-1. Execute `GeradorTeste.m` no **GNU Octave** ou **MATLAB** para gerar os vetores de teste binários (`poses.txt` e `deltas.txt`).
-2. Rode a simulação comportamental no **Vivado** utilizando `tb_Cinematica_550.vhd` para gerar `saida_vivado.txt`.
-3. Execute `Comparador.m` para calcular as métricas de erro (RMSE) e gerar os gráficos comparativos entre software e hardware.
+
 
 ---
 
