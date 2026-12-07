@@ -1,6 +1,6 @@
 # Implementação Embarcada do Algoritmo Levenberg-Marquardt para Calibração de Robôs Industriais Usando SoC FPGA
 
-Este repositório contém a implementação de co-design hardware/software para a calibração cinemática de robôs industriais utilizando o algoritmo de otimização **Levenberg-Marquardt** em uma plataforma **SoC FPGA**.
+Este repositório contém a implementação de co-design hardware/software para a calibração cinemática de robôs industriais utilizando o algoritmo de otimização **Levenberg-Marquardt** e **PSO** em uma plataforma **SoC FPGA**.
 
 ---
 
@@ -19,8 +19,11 @@ Para atingir alto desempenho e execução embarcada, o processamento foi partici
 ```text
 ├── Hardware32/       # Códigos-fonte em VHDL (.vhd) da lógica programável (PL) e interfaces AXI
 ├── Software32/       # Scripts Python (.py) e notebooks Jupyter (.ipynb) com o algoritmo LM
+├── Validacao32/      # Testbench VHDL e scripts Octave/MATLAB para validação numérica
+├── Resultados/       # Diagramas da arquitetura, gráficos comparativos e relatórios do Vivado
 └── README.md         # Documentação principal do projeto
 ```
+
 
 ---
 
@@ -73,7 +76,7 @@ Comparação numérica da cinemática direta entre o modelo de referência em so
 #### Análise Gráfica do Erro e Espaço de Trabalho 3D
 ![Gráficos de Validação Hardware vs Software](Resultados/grafico_validacao_vivado.png)
 
-#### Validação de Iterações / Simulação
+#### Tempo de excução de uma pose(start/ready)
 ![Validação de Iterações](Resultados/26iterr.png)
 
 
